@@ -1,96 +1,53 @@
 # AGENTS.md
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+本项目为 Claude Code 提供双行 ANSI 状态栏，也为 Codex 提供由 `Stop` hook 输出的会话快照。两条链路各自解析宿主的会话记录，共用定价和渲染代码。
 
-## 项目概述
+## 开发和测试
 
-Codex 的自定义状态行工具，支持多提供商（DeepSeek、Anthropic、OpenAI、Gemini）。提供双行 ANSI 显示，基于 JSONL transcript 解析精确 token 统计，避免 stdin snapshot diff 机制因 context compaction 导致的振荡和重复计数。
-
-## 构建与开发命令
+在虚拟环境中安装项目和依赖。运行测试需要在同一环境中安装 `pytest`。
 
 ```bash
-# 安装依赖（在虚拟环境中）
-pip install -e .
-
-# 直接运行 CLI 入口
-python -m ccs.statusline          # ccs-statusline 入口（从 stdin 读取 JSON）
-python -m ccs.tracker             # ccs-tracker 入口（--event <type>）
-
-# 类型检查（如可用）
-mypy src/ccs/
-
-# 测试（如添加测试）
+python -m pip install -e .
 python -m pytest tests/
 ```
 
-没有 lint/formatter 配置。包不声明开发依赖。
+- `tests/test_e2e.py` 在隔离的用户目录和冻结时间下运行 Claude Code 状态栏，逐字节比较 `tests/e2e/<场景>/expected.ansi`。场景从 `stdin.json` 读取输入，可选的 `transcript.jsonl`、子代理转录本、`home/` 和 `env.json` 用于补充数据。
+- `tests/test_pricing.py` 通过 `fmt_last_cost()` 和 `fmt_cost_multi()` 验证计价。转录本、Codex、价格目录、余额和订阅用量也通过各自的公开入口测试。
+- 仅在预期输出变化时运行 `CCS_UPDATE_GOLDEN=1 python -m pytest tests/test_e2e.py`。逐项核对快照差异，在提交说明中解释变化。
 
-## 架构
+## Claude Code
 
-### 入口点
+| 入口 | 调用方式 |
+| --- | --- |
+| `ccs-statusline` / `python -m ccs.statusline` | `statusLine.command` 通过 stdin 传入会话 JSON，命令输出双行 ANSI 状态栏 |
+| `ccs-tracker` / `python -m ccs.tracker --event <事件>` | Claude Code hooks 通过 stdin 传入事件，命令写入会话、工具调用或子代理事件 |
 
-两个 CLI 命令（在 `pyproject.toml` 中定义），均由 Codex 调用，JSON 数据通过 stdin 传入：
+### 配置和目录
 
-| 命令 | 模块 | 调用者 | 用途 |
-|------|------|--------|------|
-| `ccs-statusline` | `statusline.py:main` | 状态行刷新定时器 | 从 stdin 读取会话 JSON + 从 SQLite 读取累积数据 → 向 stdout 输出双行 ANSI |
-| `ccs-tracker` | `tracker.py:main` | Hook 事件（Stop、PostToolUse、SubagentStart/Stop） | 将事件元数据持久化到 SQLite |
+- 配置位于 `~/.claude/settings.json`。[`install.sh`](install.sh) 打印待合并的配置，[`install.ps1`](install.ps1) 合并配置。两者都使用 `~/.claude/statusline/venv`。Hook 配置可参考 [`examples/settings.json`](examples/settings.json)。
+- `statusline.py` 读取 stdin 的 `transcript_path`。Claude Code 的转录本通常位于 `~/.claude/projects/<项目>/<会话 ID>.jsonl`。子代理转录本位于主文件同级的 `<会话 ID>/subagents/agent-*.jsonl`。
+- `db.py` 使用 `~/.claude/statusline/usage.db`（SQLite WAL）。`sessions` 和 `model_usage` 存转录本解析出的累计值，`tool_calls` 和 `subagent_events` 存 hook 事件。会话按 `session_id` 记录，`conversation_id` 用于查询聚合。日常刷新调用链会更新这些记录，`cleanup_stale()` 是单独的清理函数。
+- `usage.py` 查询 Claude 的 `/api/oauth/usage`。5H 和 7D 窗口优先取 stdin 的 `rate_limits`，API 补充缺失窗口和月度预算。响应保存在 `~/.claude/statusline/usage_cache.json`，默认缓存五分钟。`CCS_USAGE_API=0` 关闭订阅用量请求。凭证按 `CLAUDE_CODE_OAUTH_TOKEN`、`~/.claude/.credentials.json`、macOS 钥匙串的顺序查找。
+- `balance.py` 查询支持的第三方提供商余额或额度，缓存位于 `~/.claude/statusline/balance_cache.json`。`CCS_BALANCE_API=0` 关闭余额请求。`CCS_DEBUG=1` 会写入 `~/.claude/statusline/debug.log`。
 
-### 数据流
+### 轮次和用量
 
-```
-Codex hooks  ──stdin JSON──→ ccs-tracker ──→ SQLite (~/.Codex/statusline/usage.db)
+- `transcript.py` 从 `message.usage` 读取用量。同一个 `message.id` 保留最后一条，用于合并流式分块和多工具调用的拆分记录。不同调用各自计数。
+- `count_turns()` 统计主转录本里的真人文本消息。优先检查 `origin.kind == "human"`，旧记录再根据 `isMeta`、文本内容和命令回显前缀过滤。排除工具回传、子代理通知和带 `isCompactSummary` 的压缩摘要。主转录本尚无用量记录时也使用同一轮次规则。
+- 子代理的 token 和逐调用数据并入主会话。主会话的轮次和上下文长度保持独立。`cN` 汇总解析到的主会话和子代理 `system/compact_boundary` 事件。
+- `statusline.py` 用近期主会话用量和 stdin 快照交叉检查 `CTX`。`NEXT` 用最近上下文增长估算下一次调用。`renderer.py` 将缓存命中率计算为 `cache_read / (input + cache_read + cache_write)`，将订阅用量或余额放在第一行末尾。
+- 直连 Anthropic 且 stdin 提供正数 `cost.total_cost_usd` 时，`TOTAL` 使用该值。其他情况按转录本逐次计价，缺少逐调用数据时回退到 SQLite 的按模型累计值。`LAST` 用主转录本最后一次主线程调用，缺失时用 stdin 的 `current_usage`。
 
-Codex statusline tick ──stdin JSON──→ ccs-statusline
-  ├── JSONL transcript ──→ 解析 message.usage → 去重 → 按模型分组 → 写入 SQLite
-  ├── subagents/agent-*.jsonl ──→ 聚合子代理 token
-  ├── /api/oauth/usage（带磁盘缓存）──→ 官方订阅用量（5h/7d 窗口 + 月度预算）
-  └── stdout ──→ 终端 ANSI 显示
-```
+## Codex
 
-### 模块职责
+- `codex-statusline` / `python -m ccs.codex_statusline` 由 `Stop` hook 调用，返回包含两行快照的 `systemMessage` JSON。`--plain` 直接输出文本，`--no-color` 移除 ANSI 颜色。
+- [`install-codex.sh`](install-codex.sh) 和 [`install-codex.ps1`](install-codex.ps1) 在 `$CODEX_HOME/statusline/venv` 安装包，在 `$CODEX_HOME/config.toml` 注册 hook。`CODEX_HOME` 未设置时使用 `~/.codex`。
+- `codex_statusline.py` 优先用位置参数指定的 rollout 文件，其次用 hook 传入的 `transcript_path`。二者缺失时，`codex_transcript.py` 在 `--sessions-dir` 或默认的 `$CODEX_HOME/sessions` 下查找最近更新的 `rollout-*.jsonl`。
+- `TURNS` 每遇到一条 `turn_context` 加一，`event_msg.payload.type` 包含 `compact` 时增加压缩计数。累计和最近用量优先取 `event_msg/token_count` 的快照，缺少快照时从响应记录的用量去重汇总。限额来自 `token_count` 的 `rate_limits`。缓存命中 token 从输入总量中扣除后计入缓存读取。Codex 快照直接从 rollout 计算。
 
-- **`statusline.py`** — 编排管道：解析 stdin JSON → `get_session_metrics()` 解析 JSONL transcript → `update_session_tokens()` 写入 SQLite → `get_all_totals()` / `get_model_breakdown()` 读取 → 成本计算 → 渲染。总计：直连 Anthropic 时用 stdin 的 `cost.total_cost_usd`（含 transcript 看不到的后台调用），否则按 transcript 逐调用计价；上次：transcript 最后一次主线程调用（无 transcript 时用 stdin `current_usage`）；NEXT 用 `current_usage` 估算。
-- **`tracker.py`** — 将 `ccs-tracker --event <stop|tool|subagent-start|subagent-stop>` 分派到 db.py 写入。退出码始终为 0（即使出现异常）以防止 hook 错误。
-- **`db.py`** — 位于 `~/.Codex/statusline/usage.db` 的 SQLite（WAL 模式）。四张表：`sessions`（会话元数据、聚合令牌/轮次/子代理计数器）、`model_usage`（按模型分解的 token 追踪）、`tool_calls`、`subagent_events`。`update_session_tokens()` 和 `update_model_usage()` 直接写入 JSONL 解析值，无需 snapshot diff。
-- **`cost.py`** — 多提供商定价。用户 `pricing.yaml` 叠加合并到内置表之上；对每个候选 id（由具体到泛化）依次查：钉住的 YAML 条目（来自用户文件，或带 `prices`/`tide`/`tiers`）→ models.dev 目录（`catalog.lookup`）→ 普通内置条目 → 后备默认值。`tiers` 按每次调用的 prompt 大小（input+cache_read+cache_write）选档。计价币种：**一次会话一种货币，没有汇率换算**——会话里每个模型都有人民币价才显示 ¥，只要有一个美元定价模型就整行切 $（人民币模型改用各自的 `prices.USD` 块；`pricing.yaml` 里每个人民币条目都必须带美元块，有测试保证）。模型 ID 匹配：用户 `patterns:` glob → 精确候选链（剥 `[1m]`、点号版本转短横、网关前缀与尾部变体/版本后缀任意组合剥离）→ rapidfuzz token 匹配（键的 token 须全部出现在 id 中，版本 token 不一致则拒绝，token_set_ratio 评分），全不中才用默认值。`fmt_cost_multi()` 按模型分别定价加总；`fmt_last_cost()` 处理 per-call 成本（含 Anthropic cache_write）。
-- **`transcript.py`** — JSONL transcript 解析核心。`get_session_metrics()`：过滤含 `message.usage` 的条目，连续去重（user 消息打断链），按 `message.model` 分组统计，聚合子代理 `agent-*.jsonl`，检测 `compact_boundary` 压缩标记。`estimate_next_replay()`：基于转录本估算下一轮重播令牌（保留用于 NEXT 显示）。
-- **`renderer.py`** — 纯 ANSI 渲染。64 级健康渐变色（绿→黄→橙→红），用于 CTX 压力条和 CACHE 命中率。双行输出，`│` 分隔符，粗体/暗色着色。CACHE 百分比 = `cache_read / (input + cache_read)`（标准缓存命中率 0-100%）。TURNS 显示 `cN` 标记压缩次数。第二行尾部渲染官方用量段（`_fmt_official_usage`）：5H/7D 滚动窗口 + MO 月度预算（USD 显示 `$used/$limit`，credits 显示数量）。
-- **`usage.py`** — Codex 官方订阅用量客户端。调用驱动 `/usage` 命令的 OAuth 端点 `GET /api/oauth/usage`（必带 `User-Agent: Codex/<ver>`，否则落入严格 429 桶）。读 token 顺序：`CLAUDE_CODE_OAUTH_TOKEN` → `~/.Codex/.credentials.json`（`claudeAiOauth.accessToken`）→ macOS 钥匙串。`normalize()` 归一化两种订阅形态：**美元预算型**（enterprise，滚动窗口为 null，`extra_usage.currency==USD`）与 **额度窗口型**（team/pro/max，`five_hour`/`seven_day` 利用率 + credits）。
-- **`catalog.py`** — models.dev 价格目录。`api.json` 压缩为 `{model_id_casefold: price_block}` 存 `~/.claude/statusline/models_dev.json`（仅取模型原厂目录，忽略转售与订阅目录；全部为美元价）。状态行每 tick 仅 stat 文件，过期（24h）时派生脱离的 `python -m ccs.catalog` 后台进程刷新（ETag 304 省流量；lock 文件兼作 1h 退避），绝不阻塞渲染。
-- **`util.py`** — 从 stdin 读取 JSON 的共享辅助函数。
+## 共用价格目录
 
-### 关键行为
-
-**Token 统计（transcript.py:get_session_metrics）：** 从 JSONL transcript 直接解析所有 API 调用的 `message.usage`，不受 context compaction 影响（compact 只插入标记，不删除旧条目）。去重策略：连续条目 usage 四元组相同且之间无 user 消息 → 保留最后一条（去除 streaming 重复）。按 `message.model` 分组，支持多模型混合会话的精确统计。
-
-**子代理聚合（transcript.py:_subagent_metrics）：** 扫描 `{session_id}/subagents/agent-*.jsonl`，每个子代理独立解析后合并到主指标。子代理模型可能与主会话不同（如 flash vs pro），各模型独立追踪、独立计价。
-
-**成本计算（cost.py:fmt_cost_multi）：** 从 `model_usage` 表获取每模型分解用量，分别定价后加总。JSONL 的 `input` 已是纯非缓存输入，无需减法拆解。Anthropic 提供商的 `cache_write` 独立计费，其中 1 小时缓存（`usage.cache_creation.ephemeral_1h_input_tokens`）按 2× 输入价。直连 Anthropic 时状态行的总计改用 Claude Code 自己的 `cost.total_cost_usd`。
-
-**会话聚合（db.py:get_all_totals）：** 通过 `conversation_id` 隔离不同对话。子代理与主会话共享 `session_id`，同一对话的所有统计聚合到同一行。
-
-**下一个重播估计（transcript.py:estimate_next_replay）：** 将最近轮次大小的平均值投影到最新调用输入上，以预测下一次重播成本。对上下文窗口进行比率检查以进行颜色编码（绿色 <50%，黄色 <80%，红色 ≥80%）。
-
-**官方用量（usage.py + statusline.py:_resolve_official_usage）：** `/api/oauth/usage` 端点限流极激进，故按 TTL（默认 300s，最低 180s，`CCS_USAGE_TTL` 可调）缓存到 `~/.Codex/statusline/usage_cache.json`；状态行每次 tick 复用缓存，仅过期时发一次同步请求（4s 超时），失败按 60s 退避并沿用旧值，绝不阻塞渲染。窗口数据以 API 为权威、缺失时回落 stdin `rate_limits`（仅 Pro/Max 提供，且为 epoch 而非 ISO）。月度预算（enterprise 美元 / team credits）仅 API 提供。置 `CCS_USAGE_API=0` 关闭全部网络请求。
-
-## 配置
-
-安装通过 `install.sh` 进行，它创建 `~/.Codex/statusline/venv`，pip 安装包，并输出用于合并到 `~/.Codex/settings.json` 的 hook + statusLine JSON。请参阅 `examples/settings.json` 获取完整配置。
-
-定价覆盖位于 `~/.Codex/statusline/pricing.yaml`（叠加合并到内置表之上，只写需要覆盖的条目即可）。设置 `CCS_DEBUG=1` 以将原始 hook JSON 写入 `~/.Codex/statusline/debug.log`。
-
-价格目录相关环境变量：`CCS_PRICING_API=0` 关闭 models.dev 价格目录（只用 YAML）。手动刷新：`python -m ccs.catalog --force`。
-
-官方用量相关环境变量：`CCS_USAGE_API=0` 关闭 `/api/oauth/usage` 网络请求（仅用 stdin 的 5h/7d 窗口）；`CCS_USAGE_TTL` 调整缓存刷新间隔（秒，最低 180）；`CLAUDE_CODE_OAUTH_TOKEN` 显式提供 OAuth token（否则自动从凭证文件/钥匙串读取）。
-
-## 测试
-
-- **`tests/test_e2e.py`（主体）**：黄金快照 E2E。每个 `tests/e2e/<场景>/` 是一套输入（`stdin.json`、transcript、`home/` 下的缓存与 `pricing.yaml`、`env.json`）加期望输出 `expected.ansi`；以子进程运行状态行，时间冻结在 2026-09-23T12:00Z、HOME 隔离、不联网。
-- **`tests/test_pricing.py`**：计价规则表驱动，只调公开的 `fmt_last_cost` / `fmt_cost_multi`。
-- 其余只保留规则密集且走公开函数的测试：transcript 去重与尖峰过滤、`usage.normalize`、balance 缓存不串味、catalog 刷新调度、codex。不为私有函数写单元测试。
-- 更新快照：`CCS_UPDATE_GOLDEN=1 python -m pytest tests/test_e2e.py`。更新前逐项核对 diff，并在提交说明里解释输出为何变化。
-
-## 数据库生命周期
-
-位于 `~/.Codex/statusline/usage.db` 的 SQLite。30 天未更新的会话将被自动清理。删除 `.db` 文件以重置所有数据。`db.ensure_session()` 中的会话级幂等性缓存（`_known_sessions` 集合）在清理时被清除。
+- 两条入口共用 `catalog.py`、`cost.py` 和 `renderer.py`。手工价目覆盖位于 `~/.claude/statusline/pricing.yaml`，models.dev 原厂美元价缓存位于 `~/.claude/statusline/models_dev.json`，内置价目位于 [`src/ccs/pricing.yaml`](src/ccs/pricing.yaml)。
+- `catalog.py` 在缓存缺失或满 24 小时时启动后台刷新，支持 ETag 和一小时失败退避。用状态栏虚拟环境的 Python 执行 `python -m ccs.catalog --force` 可立即刷新。`CCS_PRICING_API=0` 关闭自动同步并停用目录缓存。
+- 模型匹配依次使用 `patterns`、精确候选链和受版本约束的模糊匹配。对同一个候选 ID，用户 YAML 覆盖和带 `prices`、`tide`、`tiers` 的内置条目优先，其次是 models.dev 缓存，再是普通内置价。
+- 分档计价使用单次调用的输入、缓存读、缓存写之和。峰谷使用调用时间。Anthropic 1 小时写缓存用量来自 `usage.cache_creation.ephemeral_1h_input_tokens`，默认使用输入价的两倍。会话中所有模型都有人民币价时显示人民币，其余会话使用各模型的美元价。
