@@ -224,11 +224,15 @@ class TestContextLenStableRecent(unittest.TestCase):
                 _assistant("2024-01-01T10:00:01.000Z", "m1", 100, 800_000, 0),
                 {"type": "system", "subtype": "compact_boundary",
                  "timestamp": "2024-01-01T10:00:01.500Z"},
+                {**_user_text("2024-01-01T10:00:01.600Z", "压缩摘要"),
+                 "isCompactSummary": True, "isVisibleInTranscriptOnly": True},
                 _assistant("2024-01-01T10:00:02.000Z", "m2", 100, 30_000, 0),
             ]
             _write(path, events)
             m = get_session_metrics(str(path))
             self.assertEqual(m["context_len"], 30_100)
+            self.assertEqual(m["turn_count"], 1)
+            self.assertEqual(m["compaction_count"], 1)
 
     def test_subagent_turns_not_merged_into_main_turn_count(self):
         """子代理 token 合并，但 turn_count / context_len 保持主会话。"""

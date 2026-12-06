@@ -5,11 +5,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
-面向 **多提供商**（DeepSeek、Anthropic、OpenAI、Gemini）优化的 [Claude Code](https://code.claude.com) 生产级自定义状态行。双行 ANSI 显示，支持精确成本计算、基于 JSONL transcript 的 token 统计、缓存命中率、压缩检测和子代理聚合。
+Claude Code 的双行状态栏，显示会话成本、上下文使用率、缓存命中率和子代理统计。支持 Anthropic、DeepSeek、OpenAI、Gemini 等提供商。 [Claude Code](https://code.claude.com)
+
+[安装与更新](#快速开始) · [刷新模型价格](#刷新模型价格) · [故障排除](#故障排除)
 
 ## 为什么需要这个工具
 
-Claude Code 内置的 `cost.total_cost_usd` 假定使用 Anthropic USD 定价。如果你使用 DeepSeek（¥/CNY）、Gemini 或 OpenAI，内置成本数据毫无意义。更关键的是，`context_window.total_input_tokens` 在每次 context compaction 后会重置，使得增量 snapshot-diff 累积变得不可靠。本工具：
+Claude Code 内置费用使用 Anthropic 美元定价。这个状态栏可按实际提供商估算费用，并在上下文压缩后继续累计会话 token。
 
 - 直接解析 Claude Code **磁盘上的 JSONL transcript**，获取权威 token 计数
 - 使用 **实际提供商定价表** 计算成本（按模型、按厂商发布币种）
@@ -23,49 +25,27 @@ Claude Code 内置的 `cost.total_cost_usd` 假定使用 Anthropic USD 定价。
 ## 显示效果
 
 ```
-DeepSeek-V4-Pro │ CTX ▓▓▓░░░░░ 38% │ NEXT 248.000k→150 [¥0.014] │ TOTAL ¥0.80 │ LAST ¥0.012
-TURNS 47c2 │ IN 512.384k │ OUT 84.030k │ CACHE 96.351% 13.376M │ TOOLS 63 │ AGENTS 2/1r │ 57m35s
+DeepSeek-Flash │ LAST ¥0.012 │ TOTAL ¥1.01 │ NEXT 248k→150 [¥0.014]
+CTX ▓▓░░░░░░ 24% │ IN 500k │ OUT 84k │ CACHE 96.296% 13M │ TURNS 47c2 │ TOOLS 63 │ AGENTS 2/1r
 ```
-
-![Claude Code 状态行演示](docs/screenshot.png)
-
-**第一行：** 模型名称 · 上下文压力（64 级渐变色条 + 百分比）· 重播估算及预测成本 · 会话累计成本 · 上一轮成本
-
-**第二行：** 轮次计数（`cN` = N 次压缩）· 非缓存输入令牌 · 输出令牌 · 缓存命中率 + 绝对值 · 工具调用次数 · 子代理（总计/运行中）· 会话持续时间
-
-颜色规则：上下文压力 0–100% 采用绿 → 黄 → 红渐变；缓存健康度同样使用绿 → 黄 → 红（反色——命中率高为绿色）。256 色 64 级 ANSI 色阶。
 
 ### 指标释义
 
-**第一行** — 上下文 + 成本：
-
 | 字段 | 示例 | 含义 |
 |------|------|------|
-| `MODEL` | `DeepSeek-V4-Pro` | 当前模型名称 |
-| `CTX ▓▓░░ 38%` | `CTX ▓▓▓░░░░░ 38%` | 上下文压力。基于 transcript `context_len`（最近一次 API 调用总令牌数）计算，不受 compaction 重置影响。绿 <50%，黄 50–80%，红 >80% |
-| `NEXT` | `248.000k→150 [¥0.014]` | 预计下一轮上下文 = 当前 `context_len` + 平均每轮增长增量。→ 预估输出 [预测成本]。超过 50% 变黄，超过 80% 变红 |
-| `TOTAL` | `¥0.80` | 会话累计成本。按模型分别计价后加总 |
-| `LAST` | `¥0.012` | 最近一次 API 调用的精确成本。使用 stdin 的 `current_usage`，非累计值 |
-
-**第二行** — 会话统计：
-
-| 字段 | 示例 | 含义 |
-|------|------|------|
-| `TURNS` | `47c2` | 轮次数。`cN` 后缀 = N 次 context compaction。无后缀 = 零压缩 |
-| `IN` | `512.384k` | 总非缓存输入令牌。从 JSONL transcript 解析，不受压缩重置影响 |
-| `OUT` | `84.030k` | 所有 API 调用的总输出令牌 |
-| `CACHE` | `96.351% 13.376M` | 缓存命中率 + 缓存读取令牌绝对值。公式：`cache_read / (input + cache_read)`。反色——命中率越高越绿 |
-| `TOOLS` | `63` | 工具调用次数（含 `PostToolUseFailure` 钩子记录的失败调用） |
-| `AGENTS` | `2/1r` | 子代理事件：总启动数 / 当前运行数（`r` 后缀）。无运行中时只显示总数 |
-| 持续时间 | `57m35s` | 会话已用时间，从 `started_at` 时间戳计算 |
-
-**CACHE 说明**：百分比使用 JSONL 解析的 cache_read 与 input 计算，而非 snapshot 值。非缓存输入（`IN`）已排除 cache_read，避免重复计数。
-
-**NEXT 估算逻辑**：取转录中最近几轮（最近 5 个 user→assistant 周期）的平均大小，投射到最新 API 调用的输入上。通过半切分比率检测增长趋势（稳定/上升/下降）。当 `estimated_tokens / ctx_window_size` 超过 50% 变黄，超过 80% 变红作为溢出预警。
+| `LAST` | `¥0.012` | 最近一次主会话 API 调用按标价估算的成本。优先读取 transcript，缺失时用 stdin 的 `current_usage`。 |
+| `TOTAL` | `¥1.01` | 会话累计成本。直连 Anthropic 时优先用 Claude Code 提供的 `cost.total_cost_usd`。其他情况按记录的调用逐笔估算，包含子代理。 |
+| `NEXT` | `248k→150 [¥0.014]` | 下一次 API 调用的预计上下文、输出 token 和成本。 |
+| `CTX` | `24%` | 上下文窗口使用率估算。交叉检查 transcript 中的近期用量和 stdin 快照。 |
+| `IN` / `OUT` | `500k` / `84k` | 非缓存输入和输出的累计 token 数。缓存读写单独统计。 |
+| `CACHE` | `96.296% 13M` | 缓存命中率和读取 token 数。命中率为 `cache_read / (input + cache_read + cache_write)`。 |
+| `TURNS` | `47c2` | 主会话中用户发出的文本消息轮次。`c2` 表示压缩了两次。 |
+| `TOOLS` | `63` | 已配置 hook 记录的工具调用次数。 |
+| `AGENTS` | `2/1r` | 启动的子代理总数。示例中还有一个在运行。 |
 
 ## 官方订阅用量
 
-当你以 Claude.ai 订阅账户登录 Claude Code 后，状态行可在第二行末尾追加你的**官方用量**——与 `/usage` 命令显示的数字一致：
+使用 Claude.ai 订阅账户登录 Claude Code 后，第一行可显示官方用量窗口和月度预算。
 
 ```
 … │ 5H 24% 4h57m │ 7D 81% 5d14h │ MO 8.18k/25k 33%    Pro / Max / Team
@@ -83,9 +63,9 @@ TURNS 47c2 │ IN 512.384k │ OUT 84.030k │ CACHE 96.351% 13.376M │ TOOLS 6
 - **窗口 / credits 型**（Pro、Max、Team）：显示 5H + 7D 滚动窗口及重置倒计时；若启用超额用量，再显示月度 credits 预算。
 - **Enterprise（按席位）**：滚动窗口不适用（API 返回 `null`），仅显示月度**美元**预算。
 
-**数据来源。** OAuth 保护的 `GET /api/oauth/usage` 端点（`/usage` 命令本身调用的同一个）；当该 API 不可用时，5H/7D 窗口回落到状态行 stdin 的 `rate_limits` 字段。该端点限流极激进，故响应缓存到磁盘（`~/.claude/statusline/usage_cache.json`），最多每 5 分钟刷新一次——网络请求**绝不阻塞渲染**（4 秒超时，失败沿用旧值并按 60 秒退避重试）。OAuth token 读取顺序：`CLAUDE_CODE_OAUTH_TOKEN` → `~/.claude/.credentials.json` → macOS 钥匙串。
+各时间窗口优先读取 stdin 的 `rate_limits`。OAuth 端点 `GET /api/oauth/usage` 补充缺失的窗口和月度预算。磁盘缓存位于 `~/.claude/statusline/usage_cache.json`，默认有效五分钟。刷新请求超时为四秒，失败时沿用已有结果。OAuth token 依次从 `CLAUDE_CODE_OAUTH_TOKEN`、Claude Code 凭证文件和 macOS 钥匙串读取。
 
-设 `CCS_USAGE_API=0` 可关闭全部网络请求（Pro/Max 的 stdin 5H/7D 窗口仍会显示）。
+设置 `CCS_USAGE_API=0` 可关闭订阅用量 API 请求，stdin 提供的窗口仍会显示。
 
 ## 提供商余额 / 额度
 
@@ -102,13 +82,16 @@ TURNS 47c2 │ IN 512.384k │ OUT 84.030k │ CACHE 96.351% 13.376M │ TOOLS 6
 | DeepSeek | `GET /user/balance`（官方） | `DEEPSEEK_API_KEY` |
 | OpenAI | `GET /dashboard/billing/credit_grants`（未公开） | `OPENAI_SESSION_KEY`（浏览器会话 key） |
 | MiniMax | `GET /v1/token_plan/remains`（配额） | `MINIMAX_API_KEY`，或自动从 `~/.minimaxi/credentials.json` / `mmx` CLI 状态发现 |
+| 智谱 | `GET /api/monitor/usage/quota/limit` | `ZHIPU_API_KEY` |
 | Anthropic | 委托给上文「官方订阅用量」 | — |
 
-提供商从模型 ID 解析，含**代理模式**——真实模型名通过 `ANTHROPIC_DEFAULT_*_MODEL_NAME` 还原。与官方用量一样，响应磁盘缓存以规避限流，且绝不阻塞渲染。
+状态行从模型 ID 解析提供商。支持的代理配置通过 `ANTHROPIC_DEFAULT_*_MODEL_NAME` 指定实际模型名。余额响应会缓存到磁盘。
 
 设 `CCS_BALANCE_API=0` 关闭全部余额网络请求；`CCS_BALANCE_TTL` 调整缓存刷新间隔（秒，最低 `180`，默认 `300`）。
 
 ## 快速开始
+
+### macOS、Linux 和 WSL
 
 ```bash
 git clone https://github.com/stofancy/claude-code-statusline.git
@@ -116,17 +99,39 @@ cd claude-code-statusline
 bash install.sh
 ```
 
-安装脚本会在 `~/.claude/statusline/venv` 创建虚拟环境（Windows 使用 `Scripts/*.exe`，POSIX 使用 `bin/*`），并输出适配当前平台的 `settings.json` 配置片段。路径采用正斜杠 `~/` 格式，因为 Claude Code 通过 bash 调用 hook，Windows 反斜杠路径会被破坏。
+将脚本打印的配置合并到 `~/.claude/settings.json`。 [配置示例](examples/settings.json)
 
-本地克隆采用 **editable 模式**（`pip install -e`）安装，修改源码后无需重装，下次状态行刷新即自动生效。
+### Windows 原生环境（PowerShell 7+）
 
-或通过 pip 安装：
+```powershell
+git clone https://github.com/stofancy/claude-code-statusline.git
+cd claude-code-statusline
+pwsh -File install.ps1
+```
+
+PowerShell 安装脚本会将 hook 和状态行配置合并到 `~/.claude/settings.json`。两个安装脚本都使用 `~/.claude/statusline/venv`，首次配置后重启 Claude Code。
+
+### 更新本地克隆
+
+在安装时使用的仓库目录快进分支，然后更新 Python 依赖。可编辑安装会直接读取该目录下的源码。
+
+```bash
+git pull --ff-only
+"$HOME/.claude/statusline/venv/bin/python" -m pip install -e .
+```
+
+```powershell
+git pull --ff-only
+& "$HOME/.claude/statusline/venv/Scripts/python.exe" -m pip install -e .
+```
+
+### 通过 pip 安装
 
 ```bash
 pip install git+https://github.com/stofancy/claude-code-statusline.git
 ```
 
-然后将 hook + statusline 配置合并到 `~/.claude/settings.json`（参见 `examples/settings.json`）。重启 Claude Code。
+将[配置示例](examples/settings.json)合并到 `~/.claude/settings.json`，让其中的命令指向你安装的入口，然后重启 Claude Code。
 
 ## Codex 支持
 
@@ -186,47 +191,38 @@ command = '"/path/to/python" -m ccs.codex_statusline'
 ## 环境要求
 
 - Python 3.11+
-- `pyyaml`（自动安装）
+- `pyyaml` 和 `rapidfuzz`（随包安装）
 - SQLite3（标准库自带）
 
 ## 定价
 
-美元标价每天从 [models.dev](https://models.dev) 拉取，由后台独立进程完成（状态行从不等待网络；缓存位于 `~/.claude/statusline/models_dev.json`）。手动刷新：`python -m ccs.catalog --force`。
+### 刷新模型价格
 
-内置定价表 `src/ccs/pricing.yaml` 保存 models.dev 无法表达的信息——人民币原生价、DeepSeek 峰谷价、自定义分档——这些条目优先；普通美元条目仅作离线兜底。`~/.claude/statusline/pricing.yaml` 叠加在内置表之上且始终优先（只写部分条目即可）。按上下文长度分档（`tiers: [{above: N, ...}]`）逐次调用精确计价。
+状态行运行时，本地缓存达到 24 小时后会启动后台进程，从 [models.dev](https://models.dev/) 同步模型原厂价。状态行从 `~/.claude/statusline/models_dev.json` 读取价目，刷新期间继续显示。
 
-第三方网关的模型 id 由三层匹配落到表内键：`pricing.yaml` 的 `patterns:` glob 规则（显式覆盖，首个命中生效）→ 精确链（任意组合地剥离 `[1m]` 缓存后缀、点号版本、网关前缀与变体/版本后缀，如 `newapi/deepseek-v4-flash-v2` → `deepseek-v4-flash`）→ [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz) `token_set_ratio` 匹配（只在该 id 的 token 全覆盖的键里评分；带 id 缺失版本的键、以及不同代的键直接排除，`v3` 请求不会借用 `v4` 的价格）。三者都不命中的 id 用默认价，并在 `CCS_DEBUG=1` 时写入 debug 日志。
+需要立即更新时，按安装环境执行。
 
-币种规则：**一次会话只用一种货币，全程不换算。** 会话里每个模型都有人民币价时显示 `¥`；只要出现一个美元定价的模型（Claude、GPT、Gemini、Grok、Kimi…），整行切到 `$`，人民币模型改用它自己的美元块（`pricing.yaml` 里每个人民币条目都带美元块，由测试保证）。全程不引入汇率。
+```bash
+"$HOME/.claude/statusline/venv/bin/python" -m ccs.catalog --force
+```
 
-下表是 **2026-10-28 逐家核对的官方标价**，单位每百万 tokens，币种按各厂商发布口径
-（国内厂商为 ¥ 原生价，其余为 $）。两边都不做汇率换算。
+```powershell
+& "$HOME/.claude/statusline/venv/Scripts/python.exe" -m ccs.catalog --force
+```
 
-| 提供商 | 模型 | 输入 | 缓存命中 | 输出 | 币种 |
-|----------|-------|-------|-----------|--------|------|
-| DeepSeek | `deepseek-flash`（高峰价；空闲半价） | 2.00 | 0.04 | 8.00 | ¥ |
-| DeepSeek | `deepseek-v4-pro`（高峰价；空闲半价） | 9.00 | 0.30 | 27.00 | ¥ |
-| Anthropic | `claude-opus-5` / `claude-opus-4-8` | 5.00 | 0.50 | 25.00 | $ |
-| Anthropic | `claude-sonnet-5` | 2.00 | 0.20 | 10.00 | $ |
-| Anthropic | `claude-haiku-4-5` | 1.00 | 0.10 | 5.00 | $ |
-| OpenAI | `gpt-5` | 1.25 | 0.125 | 10.00 | $ |
-| OpenAI | `gpt-5-6-sol`（促销价至少到 2026-11-21；>272k 翻倍） | 4.00 | 0.40 | 20.00 | $ |
-| Google | `gemini-2.5-pro`（>200k：输入 2×、输出 1.5×） | 1.25 | 0.125 | 10.00 | $ |
-| Google | `gemini-2.5-flash` | 0.30 | 0.03 | 2.50 | $ |
-| xAI | `grok-4.6`（>200k 翻倍） | 2.00 | 0.50 | 6.00 | $ |
-| 智谱 | `glm-5.2` | 8.00 | 2.00 | 28.00 | ¥ |
-| 智谱 | `glm-4.7`（≥32k 输入档） | 4.00 | 0.80 | 16.00 | ¥ |
-| MiniMax | `MiniMax-M3`（永久五折；>512k 翻倍） | 2.10 | 0.42 | 8.40 | ¥ |
-| MiniMax | `MiniMax-M3.1-Flash` | 1.00 | 0.10 | 4.00 | ¥ |
-| 小米 MiMo | `mimo-v2.6-pro` | 3.00 | 0.025 | 6.00 | ¥ |
-| 小米 MiMo | `mimo-v2.6-flash` | 1.00 | 0.02 | 2.00 | ¥ |
+通过 pip 安装时，使用当初安装包的 Python。只安装了 Codex hook 时，可以用它的虚拟环境执行同一模块，两者共用价格缓存。
 
-DeepSeek 高峰时段为北京时间周一至周五 9:00–12:00、14:00–18:00（UTC 01:00–04:00、
-06:00–10:00），周末全天空闲；空闲时段半价，逐次调用选价。中国法定节假日官方也算
-空闲，但本地没有节假日日历，未建模。GLM 缓存写入当前免费，
-标价按输入长度分档，表内记录高档。已从厂商价页下线的模型（如 `deepseek-chat`、
-`deepseek-r1`、MiniMax M2 系列、MiMo V2.5）保留最后已知价用于历史 transcript，
-详见 `pricing.yaml` 各厂商注释块。
+`models: updated` 表示刷新成功，命令会同时显示目录条目数。`models: failed` 表示刷新失败，已有缓存会保留。状态行下次刷新时会读取新缓存。设置 `CCS_PRICING_API=0` 可只使用 YAML 价目。
+
+### 每次调用采用的价格
+
+1. `~/.claude/statusline/pricing.yaml` 覆盖对应的内置条目，只需写要覆盖的模型。
+2. 内置表里的原生币种、峰谷或显式分档条目优先用于相应模型。
+3. models.dev 缓存提供普通美元价。[内置价目表](src/ccs/pricing.yaml) 中的普通美元条目用于离线兜底。
+
+模型匹配依次检查 `patterns` 显式规则、原始和归一化 ID、带版本约束的模糊匹配。设置 `CCS_DEBUG=1` 可记录未匹配、使用默认价格的模型 ID。
+
+上下文分档以每次请求的 token 数为准，包含缓存读写。峰谷价按每次调用的时间选择。所有模型都有人民币价时显示 `¥`，有模型需要美元价时整行显示 `$`。各模型使用对应币种的已发布价目。
 
 ## 架构
 
@@ -241,7 +237,8 @@ Claude Code statusline tick (every 15s) → ccs-statusline
   ├── JSONL transcript ─── parse message.usage entries → dedup → per-model aggregation
   ├── subagents/agent-*.jsonl ─── aggregate subagent token usage
   ├── /api/oauth/usage ─── official subscription usage (disk-cached, 5min TTL)
-  ├── provider balance API ─── DeepSeek / OpenAI / MiniMax balance (disk-cached)
+  ├── provider balance API ─── cached balance or quota
+  ├── pricing ─── models.dev catalog + YAML rules
   ├── SQLite ─── write parsed values to sessions + model_usage tables
   └── stdout ─── 2-line ANSI text
 ```
@@ -265,13 +262,7 @@ Claude Code statusline tick (every 15s) → ccs-statusline
 
 ### Token 统计原理
 
-Token 统计数据**直接从 Claude Code 的 JSONL transcript 读取**——这是每次 API 调用的权威记录。这避免了 snapshot-diff 累积的三个问题：
-
-1. **压缩振荡**：`total_input_tokens` 在压缩后重置，导致上下文回填期间每次 tick 都产生虚假的"新调用"。JSONL 条目是不可变的——压缩会插入 `compact_boundary` 标记，但不会删除历史条目。
-2. **多调用合并**：15 秒 tick 间隔内的多次 API 调用被合并为一次累积。JSONL 则记录每次调用的独立数据。
-3. **cache_read 重复计数**：公式 `per_call_total_input = input + cache_read` 会夸大输入。JSONL 将 `input_tokens`（非缓存）与 `cache_read_input_tokens`（缓存命中）分开记录。
-
-**去重策略**：`(input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens)` 四元组完全相同的连续 usage 条目视为流式重复——每个组中只保留最后一条。用户消息会打断连续链，防止跨轮次误去重。
+状态栏从 JSONL transcript 读取用量记录，每个 `message.id` 保留最后一条。非缓存输入、输出、缓存读和缓存写分别累计。主会话轮次排除工具回传、子代理通知和自动生成的压缩摘要。`compact_boundary` 单独计入压缩次数。
 
 ### 子代理聚合方式
 
@@ -285,7 +276,7 @@ Claude Code 将子代理的 API 调用存储在 `subagents/agent-*.jsonl` 文件
 
 | Hook | 用途 |
 |------|---------|
-| `Stop` | 轮次边界标记 |
+| `Stop` | 更新会话记录 |
 | `PostToolUse` | 统计工具调用次数 |
 | `PostToolUseFailure` | 统计失败的工具调用次数 |
 | `SubagentStart` | 追踪子代理启动 |
@@ -302,12 +293,12 @@ Claude Code 将子代理的 API 调用存储在 `subagents/agent-*.jsonl` 文件
 | `CLAUDE_CODE_OAUTH_TOKEN` | 显式提供 OAuth token；否则自动从凭证文件 / 钥匙串读取 |
 | `CCS_BALANCE_API=0` | 关闭提供商余额/额度/配额查询 |
 | `CCS_BALANCE_TTL` | 提供商余额缓存刷新间隔（秒，最低 `180`，默认 `300`） |
-| `DEEPSEEK_API_KEY` / `OPENAI_SESSION_KEY` / `MINIMAX_API_KEY` | `BAL` 余额段的提供商凭证 |
+| `DEEPSEEK_API_KEY` / `OPENAI_SESSION_KEY` / `MINIMAX_API_KEY` / `ZHIPU_API_KEY` | `BAL` 余额段的提供商凭证 |
 | `CCS_LANG` | 界面语言——`en`（默认）或 `zh`；未设时回落到 `$LANG`/`$LC_ALL` |
 
 ## 数据库
 
-位置：`~/.claude/statusline/usage.db`（SQLite，WAL 模式）。
+会话和 hook 统计保存在 `~/.claude/statusline/usage.db`（SQLite，WAL 模式）。
 
 | 表 | 内容 |
 |-------|----------|
@@ -316,32 +307,22 @@ Claude Code 将子代理的 API 调用存储在 `subagents/agent-*.jsonl` 文件
 | `tool_calls` | 每轮工具调用记录 |
 | `subagent_events` | 子代理启动/停止事件 |
 
-超过 30 天未更新的会话会自动清理。删除 `usage.db` 可重置所有累计数据。
-
 ## 故障排除
 
 | 现象 | 解决方法 |
 |---------|-----|
-| 状态行未显示 | 检查 `~/.claude/settings.json` 中的 `statusLine` 配置，重启 Claude Code |
-| 成本显示 `-` | 检查 `pricing.yaml` 是否存在；验证模型 ID 是否匹配定价条目 |
-| NEXT 显示 `-` | 正常——会话早期尚无 transcript；首次响应后即会显示 |
-| CACHE 异常高/低 | 缓存命中率 = `cache_read / (input + cache_read)`；>90% 对 DeepSeek 属于正常 |
-| TURNS 显示 `cN` | 压缩次数——正常，表示上下文被压缩的次数 |
-| 重启后数字异常 | 删除 `usage.db` 重置累计计数器 |
+| 更新后状态行未显示 | 检查 `~/.claude/settings.json` 里的 `statusLine.command` 路径，并[更新该环境的依赖](#更新本地克隆)。 |
+| 新模型的价格异常 | [刷新价格目录](#刷新模型价格)，检查本地 YAML 覆盖项，并用 `CCS_DEBUG=1` 查看模型匹配情况。 |
+| `models: failed` | 检查能否访问 `https://models.dev/api.json`，然后重试刷新命令。 |
+| 会话启动时 `NEXT` 显示 `-` | 等待首次 API 响应，状态栏收到上下文用量后即可估算。 |
+| `TOTAL` 与提供商账单不同 | 确认数字来自 Claude Code 累计金额还是按标价估算。账户折扣和代理价格会影响实际账单。 |
 
 ## 兼容性
 
 - Linux（x86_64、aarch64）
 - macOS（Apple Silicon、Intel）
-- Windows（WSL2）
-- 支持 ANSI 的 Windows Terminal
+- Windows（PowerShell 7+ 或 WSL2，使用支持 ANSI 的终端）
 
-## 详细文档
-
-详见专用文档（中英双语，互相引用）：
-
-- **English**: [Architecture](docs/en/architecture.md) · [Installation](docs/en/installation.md) · [Configuration](docs/en/configuration.md)
-- **中文**: [架构](docs/zh/architecture.md) · [安装](docs/zh/installation.md) · [配置](docs/zh/configuration.md)
 
 ## 许可证
 

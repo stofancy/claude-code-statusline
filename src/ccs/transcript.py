@@ -217,12 +217,11 @@ def parse_transcript(path: str | None) -> list[dict]:
 def _is_human_user_turn(ev: dict) -> bool:
     """是否为真人对话轮次。
 
-    Claude Code 为每条 user 事件标注 ``origin.kind``（真人输入为 ``human``；
-    子代理交回为 ``peer``，任务通知为 ``task-notification``），有则以它为准。
-    旧 transcript 没有该字段时，排除 ``isMeta``（skill 展开等注入内容）后按文本
-    前缀排除 tool_result / 斜杠命令 / 本地命令回显 / task 通知。
+    优先使用 Claude Code 的 ``origin.kind``，其中 ``human`` 表示真人输入。
+    转录本缺少 origin 时，通过 ``isMeta`` 和文本内容排除注入消息、工具回传、
+    本地命令回显和任务通知。压缩摘要由 Claude Code 生成，单独排除。
     """
-    if ev.get("type") != "user":
+    if ev.get("type") != "user" or ev.get("isCompactSummary"):
         return False
     origin = ev.get("origin")
     if isinstance(origin, dict) and origin.get("kind"):
@@ -378,7 +377,7 @@ def get_session_metrics(transcript_path: str) -> dict:
 
     if not usage_entries:
         metrics = _empty_metrics()
-        metrics["turn_count"] = sum(1 for e in events if e.get("type") == "user")
+        metrics["turn_count"] = count_turns(events)
         _metrics_cache[key] = (effective_mtime, metrics)
         return metrics
 

@@ -5,11 +5,13 @@
 
 [**English**](README.md) | [中文](README.zh.md)
 
-Production-grade custom statusline for [Claude Code](https://code.claude.com) optimised for **multi-provider** usage (DeepSeek, Anthropic, OpenAI, Gemini). Dual-line ANSI display with accurate cost calculation, JSONL-transcript-based token metrics, cache hit rate, compaction detection, and subagent aggregation.
+A two-line statusline for Claude Code with session costs, context usage, cache hit rate and subagent totals. It supports Anthropic and third-party providers such as DeepSeek, OpenAI and Gemini. [Claude Code](https://code.claude.com)
+
+[Install or update](#quick-start) · [Refresh model prices](#refresh-model-prices) · [Troubleshooting](#troubleshooting)
 
 ## Why
 
-Claude Code's built-in `cost.total_cost_usd` assumes Anthropic USD pricing. If you use DeepSeek (¥/CNY), Gemini, or OpenAI, the built-in cost is meaningless. More critically, `context_window.total_input_tokens` resets after each context compaction, making incremental snapshot-diff accumulation unreliable. This tool:
+Claude Code's built-in cost uses Anthropic USD prices. This statusline can estimate costs for requests routed to other providers and keep session token totals across context compactions.
 
 - Parses Claude Code's **on-disk JSONL transcript** directly for authoritative token counts
 - Calculates cost using **actual provider pricing tables** (per model, in the vendor's own currency)
@@ -23,49 +25,27 @@ Claude Code's built-in `cost.total_cost_usd` assumes Anthropic USD pricing. If y
 ## Display
 
 ```
-DeepSeek-V4-Pro │ CTX ▓▓▓░░░░░ 38% │ NEXT 248.000k→150 [¥0.014] │ TOTAL ¥0.80 │ LAST ¥0.012
-TURNS 47c2 │ IN 512.384k │ OUT 84.030k │ CACHE 96.351% 13.376M │ TOOLS 63 │ AGENTS 2/1r │ 57m35s
+DeepSeek-Flash │ LAST ¥0.012 │ TOTAL ¥1.01 │ NEXT 248k→150 [¥0.014]
+CTX ▓▓░░░░░░ 24% │ IN 500k │ OUT 84k │ CACHE 96.296% 13M │ TURNS 47c2 │ TOOLS 63 │ AGENTS 2/1r
 ```
-
-![Claude Code Statusline demo](docs/screenshot.png)
-
-**Row 1:** Model name · context pressure (64-level gradient bar + %) · replay estimate with predicted cost · session cumulative cost · last-turn cost
-
-**Row 2:** Turn count (`cN` = N compactions) · non-cache input tokens · output tokens · cache hit rate + absolute · tool calls · subagents (total/running) · session duration
-
-Colour rules: green → yellow → red for context pressure (0–100%); green → yellow → red for cache health (inverted — high hit rate is green). 256-colour 64-level ANSI ramp.
 
 ### Metrics Reference
 
-**Row 1** — context + cost:
-
 | Field | Example | Meaning |
 |-------|---------|---------|
-| `MODEL` | `DeepSeek-V4-Pro` | Current model display name |
-| `CTX ▓▓░░ 38%` | `CTX ▓▓▓░░░░░ 38%` | Context window pressure from transcript `context_len` (most recent API call total tokens). Immune to compaction reset. Green <50%, Yellow 50–80%, Red >80% |
-| `NEXT` | `248.000k→150 [¥0.014]` | Estimated next-turn context = current `context_len` + avg per-turn growth delta. → projected output [predicted cost]. Yellow at >50%, red at >80% |
-| `TOTAL` | `¥0.80` | Session cumulative cost. Summed from per-model breakdown, each priced at its own rate |
-| `LAST` | `¥0.012` | Cost of the most recent API call. Uses stdin `current_usage`, not cumulative |
-
-**Row 2** — session statistics:
-
-| Field | Example | Meaning |
-|-------|---------|---------|
-| `TURNS` | `47c2` | Turn count. `cN` suffix = N context compactions occurred. No suffix = zero compactions |
-| `IN` | `512.384k` | Total non-cache input tokens. Parsed from JSONL transcript, immune to compaction resets |
-| `OUT` | `84.030k` | Total output tokens across all API calls |
-| `CACHE` | `96.351% 13.376M` | Cache hit rate + absolute cache read tokens. Formula: `cache_read / (input + cache_read)`. Inverted colour—higher rate = greener |
-| `TOOLS` | `63` | Tool call count (includes failures from `PostToolUseFailure` hook) |
-| `AGENTS` | `2/1r` | Subagent events: total spawned / currently running (`r` suffix). Hides running count when zero |
-| Duration | `57m35s` | Elapsed session time from `started_at` |
-
-**CACHE note**: The percentage uses JSONL-parsed cache_read vs input, not snapshot values. Non-cache input (`IN`) excludes cache_read to avoid double-counting.
-
-**NEXT estimation**: Adds average per-turn context growth delta (computed from successive API calls' `input+cache_read` totals in the transcript) to the current `context_len`. Falls back to snapshot accumulation when no transcript exists. Colour warning: yellow at >50% of context window, red at >80%.
+| `LAST` | `¥0.012` | List-price estimate for the latest main-session API call. Uses transcript data when available, with stdin `current_usage` as a fallback. |
+| `TOTAL` | `¥1.01` | Session cost. Direct Anthropic sessions use Claude Code's `cost.total_cost_usd` when available. Other sessions use list-price estimates from the recorded calls, including subagents. |
+| `NEXT` | `248k→150 [¥0.014]` | Estimated context size, output tokens and cost for the next API call. |
+| `CTX` | `24%` | Estimated share of the context window in use. The statusline cross-checks recent transcript usage against the stdin snapshot. |
+| `IN` / `OUT` | `500k` / `84k` | Total non-cache input and output tokens. Cache writes and reads are tracked separately from `IN`. |
+| `CACHE` | `96.296% 13M` | Cache hit rate and cache-read tokens. The rate is `cache_read / (input + cache_read + cache_write)`. |
+| `TURNS` | `47c2` | Human text turns in the main session. The `c2` suffix records two compactions. |
+| `TOOLS` | `63` | Tool calls recorded by the configured hooks. |
+| `AGENTS` | `2/1r` | Total subagents started, with one still running in this example. |
 
 ## Official Subscription Usage
 
-When you sign in to Claude Code with a Claude.ai subscription, the statusline can append your **official usage** — the same numbers shown by the `/usage` command — to the end of row 2:
+When you sign in to Claude Code with a Claude.ai subscription, the first row can show the official usage windows and monthly budget:
 
 ```
 … │ 5H 24% 4h57m │ 7D 81% 5d14h │ MO 8.18k/25k 33%    Pro / Max / Team
@@ -83,9 +63,9 @@ Two subscription shapes are auto-detected:
 - **Window / credits plans** (Pro, Max, Team): show the 5H + 7D rolling windows with reset countdowns, plus the monthly credit budget when extra-usage is enabled.
 - **Enterprise (seat-based)**: rolling windows don't apply (the API returns `null`); only the monthly **USD** budget is shown.
 
-**Data source.** The OAuth-protected `GET /api/oauth/usage` endpoint (what `/usage` itself calls); the 5H/7D windows fall back to the statusline `rate_limits` stdin field when the API is unavailable. The endpoint is aggressively rate-limited, so responses are cached on disk (`~/.claude/statusline/usage_cache.json`) and refreshed at most once every 5 minutes — the network call **never blocks rendering** (4s timeout, stale-on-failure with a 60s retry backoff). The OAuth token is read from `CLAUDE_CODE_OAUTH_TOKEN`, then `~/.claude/.credentials.json`, then the macOS keychain.
+The statusline uses stdin `rate_limits` first for each window. The OAuth endpoint `GET /api/oauth/usage` supplies missing windows and the monthly budget. Its disk cache (`~/.claude/statusline/usage_cache.json`) has a default lifetime of five minutes. A refresh has a four-second timeout and falls back to the previous data when available. Token lookup starts with `CLAUDE_CODE_OAUTH_TOKEN`, then tries the Claude Code credentials file and the macOS keychain.
 
-Set `CCS_USAGE_API=0` to disable all network requests (the stdin 5H/7D windows still display for Pro/Max).
+Set `CCS_USAGE_API=0` to disable the subscription API request. Windows provided through stdin still display.
 
 ## Provider Balance / Credits
 
@@ -102,21 +82,24 @@ When the active model belongs to a **non-Anthropic provider** (typically via pro
 | DeepSeek | `GET /user/balance` (official) | `DEEPSEEK_API_KEY` |
 | OpenAI | `GET /dashboard/billing/credit_grants` (undocumented) | `OPENAI_SESSION_KEY` (browser session key) |
 | MiniMax | `GET /v1/token_plan/remains` (quota) | `MINIMAX_API_KEY`, or auto-discovered from `~/.minimaxi/credentials.json` / `mmx` CLI state |
+| Zhipu | `GET /api/monitor/usage/quota/limit` | `ZHIPU_API_KEY` |
 | Anthropic | delegated to the Official Subscription Usage section above | — |
 
-The provider is resolved from the model ID, including **proxy mode** where the real model name is recovered from `ANTHROPIC_DEFAULT_*_MODEL_NAME`. Like official usage, responses are disk-cached to dodge rate limits and never block rendering.
+The provider is resolved from the model ID. In supported proxy configurations, `ANTHROPIC_DEFAULT_*_MODEL_NAME` supplies the underlying model name. Balance responses are cached on disk.
 
 Set `CCS_BALANCE_API=0` to disable all balance network requests; `CCS_BALANCE_TTL` adjusts the cache refresh interval (seconds, min `180`, default `300`).
 
 ## Quick Start
 
-### macOS / Linux
+### macOS / Linux / WSL
 
 ```bash
 git clone https://github.com/stofancy/claude-code-statusline.git
 cd claude-code-statusline
 bash install.sh
 ```
+
+Merge the printed configuration into `~/.claude/settings.json`. [Example settings](examples/settings.json)
 
 ### Windows (PowerShell 7+)
 
@@ -126,9 +109,21 @@ cd claude-code-statusline
 pwsh -File install.ps1
 ```
 
-The installer creates a venv at `~/.claude/statusline/venv` (uses `Scripts/*.exe` on Windows, `bin/*` on POSIX) and prints a `settings.json` snippet with platform-correct paths. The snippet uses forward-slash `~/` paths because Claude Code invokes hooks through bash, which mangles Windows backslash paths.
+The PowerShell installer merges the hooks and statusline into `~/.claude/settings.json`. Both installers use `~/.claude/statusline/venv`. Restart Claude Code after the initial setup.
 
-The local clone is installed in **editable mode** (`pip install -e`), so editing the source and restarting is all you need — no reinstall step.
+### Update a local clone
+
+From the checkout used by the installer, fast-forward the branch and update its Python dependencies. The editable install reads changes from that checkout.
+
+```bash
+git pull --ff-only
+"$HOME/.claude/statusline/venv/bin/python" -m pip install -e .
+```
+
+```powershell
+git pull --ff-only
+& "$HOME/.claude/statusline/venv/Scripts/python.exe" -m pip install -e .
+```
 
 ### Via pip
 
@@ -136,7 +131,7 @@ The local clone is installed in **editable mode** (`pip install -e`), so editing
 pip install git+https://github.com/stofancy/claude-code-statusline.git
 ```
 
-Then merge the hook + statusline configuration into `~/.claude/settings.json` (see `examples/settings.json`). Restart Claude Code.
+Merge the [example settings](examples/settings.json) into `~/.claude/settings.json`, point the commands to the installed entry points, and restart Claude Code.
 
 ## Codex support
 
@@ -198,74 +193,42 @@ command = '"/path/to/python" -m ccs.codex_statusline'
 Restart Codex after installation, then review and trust the new hook with
 `/hooks` if Codex asks.
 
-### Environment variables
-
-| Variable | Effect |
-|---|---|
-| `CCS_LANG` | UI language — `en` (default) or `zh`. Falls back to `$LANG`/`$LC_ALL` if unset. |
-| `CCS_USAGE_API` | When `0`/`false`, disables the official `/api/oauth/usage` query — only the stdin 5H/7D windows remain. Default on. |
-| `CCS_USAGE_TTL` | Official-usage cache refresh interval in seconds (min `180`, default `300`). |
-| `CCS_PRICING_API` | `0` disables the daily models.dev price catalog (YAML tables only). |
-| `CLAUDE_CODE_OAUTH_TOKEN` | Explicit OAuth token for usage queries; otherwise auto-read from `~/.claude/.credentials.json` / macOS keychain. |
-| `CCS_BALANCE_API` | When `0`/`false`, disables provider balance/credits/quota network queries. Default on. |
-| `CCS_BALANCE_TTL` | Provider-balance cache refresh interval in seconds (min `180`, default `300`). |
-| `DEEPSEEK_API_KEY` / `OPENAI_SESSION_KEY` / `MINIMAX_API_KEY` | Provider credentials for the `BAL` balance segment (see [Provider Balance / Credits](#provider-balance--credits)). |
-| `CCS_DEBUG` | When `1`, writes hook + cost-resolution debug to `~/.claude/statusline/debug.log`. |
 
 ## Requirements
 
 - Python 3.11+
-- `pyyaml` (auto-installed)
+- `pyyaml` and `rapidfuzz` (installed with the package)
 - SQLite3 (stdlib)
 
 ## Pricing
 
-USD list prices are fetched daily from [models.dev](https://models.dev) in a detached background process (the status line never waits on it; the cache lives in `~/.claude/statusline/models_dev.json`). Run `python -m ccs.catalog --force` to refresh by hand.
+### Refresh model prices
 
-The built-in table at `src/ccs/pricing.yaml` holds what models.dev cannot express — native CNY prices, DeepSeek peak/off-peak, custom tiers — and those entries win; plain USD entries are only the offline fallback. `~/.claude/statusline/pricing.yaml` is merged on top and always wins (a partial file is fine). Context-length tiers (`tiers: [{above: N, ...}]`) are priced per call.
+While the statusline runs, a background worker refreshes the publisher prices from [models.dev](https://models.dev/) when the local cache reaches 24 hours old. The statusline reads `~/.claude/statusline/models_dev.json` and continues rendering during the refresh.
 
-Model ids from third-party gateways are matched onto a table key by three layers: `patterns:` glob rules in `pricing.yaml` (explicit override, first match wins), then an exact chain that strips `[1m]` cache suffixes, dot versions and proxy prefixes/suffixes in any combination (`newapi/deepseek-v4-flash-v2` → `deepseek-v4-flash`), then a [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz) `token_set_ratio` match over keys whose tokens all appear in the id (a key carrying a version the id lacks, or a different generation, is rejected — `v3` requests never borrow `v4` prices). Unmatched ids use the default block and are logged with `CCS_DEBUG=1`.
+To refresh immediately, run the command for your installation.
 
-Currency rule: **one currency per session, never converted.** A session is shown in `¥` only when every model in it has a renminbi price; as soon as one model is priced in USD (Claude, GPT, Gemini, Grok, Kimi …), the whole line switches to `$` and the CNY-priced models are priced from their own dollar block (every CNY entry in `pricing.yaml` carries one — enforced by a test). No exchange rate is applied anywhere.
+```bash
+"$HOME/.claude/statusline/venv/bin/python" -m ccs.catalog --force
+```
 
-Prices below are the **official list prices, verified 2026-10-28**, per million tokens, in each vendor's
-own currency (¥ native CNY where published, $ otherwise). No exchange rate is
-applied to either side.
+```powershell
+& "$HOME/.claude/statusline/venv/Scripts/python.exe" -m ccs.catalog --force
+```
 
-| Provider | Model | Input | Cache hit | Output | Currency |
-|----------|-------|-------|-----------|--------|----------|
-| DeepSeek | `deepseek-flash` (peak; off-peak is half) | 2.00 | 0.04 | 8.00 | ¥ |
-| DeepSeek | `deepseek-v4-pro` (peak; off-peak is half) | 9.00 | 0.30 | 27.00 | ¥ |
-| Anthropic | `claude-opus-5` / `claude-opus-4-8` | 5.00 | 0.50 | 25.00 | $ |
-| Anthropic | `claude-sonnet-5` | 2.00 | 0.20 | 10.00 | $ |
-| Anthropic | `claude-haiku-4-5` | 1.00 | 0.10 | 5.00 | $ |
-| OpenAI | `gpt-5` | 1.25 | 0.125 | 10.00 | $ |
-| OpenAI | `gpt-5-6-sol` (promo ≥ 2026-11-21; >272k doubles) | 4.00 | 0.40 | 20.00 | $ |
-| Google | `gemini-2.5-pro` (>200k: 2× input, 1.5× output) | 1.25 | 0.125 | 10.00 | $ |
-| Google | `gemini-2.5-flash` | 0.30 | 0.03 | 2.50 | $ |
-| xAI | `grok-4.6` (>200k doubles) | 2.00 | 0.50 | 6.00 | $ |
-| Zhipu | `glm-5.2` | 8.00 | 2.00 | 28.00 | ¥ |
-| Zhipu | `glm-4.7` (≥32k input tier) | 4.00 | 0.80 | 16.00 | ¥ |
-| MiniMax | `MiniMax-M3` (permanent 50%-off; >512k doubles) | 2.10 | 0.42 | 8.40 | ¥ |
-| MiniMax | `MiniMax-M3.1-Flash` | 1.00 | 0.10 | 4.00 | ¥ |
-| MiMo | `mimo-v2.6-pro` | 3.00 | 0.025 | 6.00 | ¥ |
-| MiMo | `mimo-v2.6-flash` | 1.00 | 0.02 | 2.00 | ¥ |
+For a pip installation, use the Python interpreter that installed the package. The Codex hook can use the same cache and its own installed Python.
 
-DeepSeek peak windows are 09:00–12:00 and 14:00–18:00 Beijing time (01:00–04:00,
-06:00–10:00 UTC) on weekdays only; weekends are off-peak all day, and off-peak is half
-price, selected per call. Chinese public holidays are also off-peak on the vendor's
-side but are not modeled here (no holiday calendar). GLM cache writes are currently free; GLM list prices are tiered by
-input length and the table records the high tier. Models no longer on the vendor's
-pricing page (e.g. `deepseek-chat`, `deepseek-r1`, MiniMax M2 series, MiMo V2.5) keep
-their last known price for historical transcripts — see the per-vendor comments in
-`pricing.yaml`.
+`models: updated` confirms the refresh. The command also prints the number of cached entries. `models: failed` means the refresh failed and the previous cache, if present, is still available. The next statusline refresh reads the updated cache. Set `CCS_PRICING_API=0` to use YAML prices only.
 
-## Documentation
+### Prices used for each call
 
-Detailed documentation available in both languages:
+1. An entry in `~/.claude/statusline/pricing.yaml` overrides the corresponding bundled entry. You can put only the entries you want to override in this file.
+2. Bundled entries with native currencies, peak/off-peak rules or explicit context tiers take priority for those models.
+3. The models.dev cache supplies standard USD prices. Plain USD entries in the [bundled pricing table](src/ccs/pricing.yaml) are the offline fallback.
 
-- **English**: [Architecture](docs/en/architecture.md) · [Installation](docs/en/installation.md) · [Configuration](docs/en/configuration.md)
-- **中文**: [架构](docs/zh/architecture.md) · [安装](docs/zh/installation.md) · [配置](docs/zh/configuration.md)
+Model matching checks explicit `patterns` rules first, then tries the original ID and normalized variants, followed by a version-aware fuzzy match. Set `CCS_DEBUG=1` to log unmatched IDs that use fallback pricing.
+
+Context tiers use the token count of each request, including cache reads and writes. Time-based prices use the call timestamp. The session displays `¥` when every model has a CNY price, or `$` when any model requires USD. Each model uses its published price in the session currency.
 
 ## Architecture
 
@@ -280,7 +243,8 @@ Claude Code statusline tick (every 15s) → ccs-statusline
   ├── JSONL transcript ─── parse message.usage entries → dedup → per-model aggregation
   ├── subagents/agent-*.jsonl ─── aggregate subagent token usage
   ├── /api/oauth/usage ─── official subscription usage (disk-cached, 5min TTL)
-  ├── provider balance API ─── DeepSeek / OpenAI / MiniMax balance (disk-cached)
+  ├── provider balance API ─── cached balance or quota
+  ├── pricing ─── models.dev catalog + YAML rules
   ├── SQLite ─── write parsed values to sessions + model_usage tables
   └── stdout ─── 2-line ANSI text
 ```
@@ -304,13 +268,7 @@ Claude Code statusline tick (every 15s) → ccs-statusline
 
 ### How Token Counting Works
 
-Token statistics are read **directly from Claude Code's JSONL transcript** — the authoritative record of every API call. This avoids the three problems of snapshot-diff accumulation:
-
-1. **Compaction oscillation**: `total_input_tokens` resets after compaction, causing phantom "new calls" on every tick during context refill. JSONL entries are immutable — compaction inserts a `compact_boundary` marker but never deletes historical entries.
-2. **Multi-call merging**: Multiple API calls between 15-second ticks merge into one accumulation. JSONL records every call individually.
-3. **cache_read double-counting**: The formula `per_call_total_input = input + cache_read` inflates input. JSONL separates `input_tokens` (non-cache) from `cache_read_input_tokens` (cache hit).
-
-**Dedup strategy**: consecutive usage entries with identical `(input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens)` are streaming duplicates — only the last in each group is kept. User messages break the consecutive chain to prevent cross-turn false dedup.
+The statusline reads usage records from the JSONL transcript and keeps the last record for each `message.id`. It keeps separate totals for uncached input, output, cache reads and cache writes. The main-session turn count excludes tool results, agent notifications and generated compaction summaries. Each `compact_boundary` contributes to the separate compaction count.
 
 ### How Subagents Are Aggregated
 
@@ -324,7 +282,7 @@ Subagents often use a different model (e.g. `deepseek-v4-flash` for subagents vs
 
 | Hook | Purpose |
 |------|---------|
-| `Stop` | Turn boundary marker |
+| `Stop` | Refreshes the session record |
 | `PostToolUse` | Counts tool calls |
 | `PostToolUseFailure` | Counts failed tool calls |
 | `SubagentStart` | Tracks subagent spawn |
@@ -341,12 +299,12 @@ Subagents often use a different model (e.g. `deepseek-v4-flash` for subagents vs
 | `CLAUDE_CODE_OAUTH_TOKEN` | Explicit OAuth token; otherwise read from credentials file / keychain |
 | `CCS_BALANCE_API=0` | Disable provider balance/credits/quota queries |
 | `CCS_BALANCE_TTL` | Provider-balance cache refresh interval in seconds (min `180`, default `300`) |
-| `DEEPSEEK_API_KEY` / `OPENAI_SESSION_KEY` / `MINIMAX_API_KEY` | Provider credentials for the `BAL` balance segment |
+| `DEEPSEEK_API_KEY` / `OPENAI_SESSION_KEY` / `MINIMAX_API_KEY` / `ZHIPU_API_KEY` | Provider credentials for the `BAL` balance segment |
 | `CCS_LANG` | UI language — `en` (default) or `zh`; falls back to `$LANG`/`$LC_ALL` |
 
 ## Database
 
-Location: `~/.claude/statusline/usage.db` (SQLite, WAL mode).
+Session and hook statistics are stored in `~/.claude/statusline/usage.db` (SQLite, WAL mode).
 
 | Table | Contents |
 |-------|----------|
@@ -355,25 +313,21 @@ Location: `~/.claude/statusline/usage.db` (SQLite, WAL mode).
 | `tool_calls` | Per-turn tool call records |
 | `subagent_events` | Subagent start/stop events |
 
-Sessions older than 30 days are auto-cleaned. Delete `usage.db` to reset all accumulated data.
-
 ## Troubleshooting
 
 | Symptom | Fix |
 |---------|-----|
-| Statusline not showing | Verify `statusLine` config in `~/.claude/settings.json`, restart Claude Code |
-| Cost shows `-` | Check `pricing.yaml` exists; verify model ID matches a pricing entry |
-| NEXT shows `-` | Normal — no transcript in early session; populates after first response |
-| CACHE unusually high/low | Cache hit rate is `cache_read / (input + cache_read)`; >90% is normal for DeepSeek |
-| TURNS shows `cN` | Compaction count — normal, indicates how many times context was compacted |
-| Numbers look wrong after restart | Delete `usage.db` to reset cumulative counters |
+| Statusline missing after an update | Check the `statusLine.command` path in `~/.claude/settings.json` and [update dependencies in that environment](#update-a-local-clone). |
+| A new model has an unexpected price | [Refresh the price catalog](#refresh-model-prices), check for a local YAML override, and enable `CCS_DEBUG=1` to check model matching. |
+| `models: failed` | Check connectivity to `https://models.dev/api.json` and rerun the refresh command. |
+| `NEXT` displays `-` at startup | Wait for the first API response so there is context usage to estimate from. |
+| `TOTAL` differs from a provider bill | Check whether the session uses Claude Code's total or a list-price estimate. Account discounts and proxy-specific pricing can affect the bill. |
 
 ## Compatibility
 
 - Linux (x86_64, aarch64)
 - macOS (Apple Silicon, Intel)
-- Windows (WSL2)
-- Windows Terminal with ANSI support
+- Windows with PowerShell 7+ or WSL2, using an ANSI-capable terminal
 
 ## License
 
