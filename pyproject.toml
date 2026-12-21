@@ -3,7 +3,8 @@ name = "claude-code-statusline"
 version = "1.1.0"
 description = "Multi-provider custom statusline for Claude Code with JSONL-transcript-based token tracking"
 readme = "README.md"
-license = {text = "MIT"}
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["pyyaml>=6.0", "rapidfuzz>=3.0"]
 
@@ -18,7 +19,7 @@ ccs-tracker = "ccs.tracker:main"
 codex-statusline = "ccs.codex_statusline:main"
 
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

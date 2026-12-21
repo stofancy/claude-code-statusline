@@ -2,7 +2,7 @@
 
 [English](README.md) | **中文**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
 Claude Code 的双行状态栏，显示会话成本、上下文使用率、缓存命中率和子代理统计。支持 Anthropic、DeepSeek、OpenAI、Gemini 等提供商。 [Claude Code](https://code.claude.com)
@@ -326,4 +326,4 @@ Claude Code 将子代理的 API 调用存储在 `subagents/agent-*.jsonl` 文件
 
 ## 许可证
 
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)

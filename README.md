@@ -1,6 +1,6 @@
 # Claude Code Statusline
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
 [**English**](README.md) | [中文](README.zh.md)
@@ -331,4 +331,4 @@ Session and hook statistics are stored in `~/.claude/statusline/usage.db` (SQLit
 
 ## License
 
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
